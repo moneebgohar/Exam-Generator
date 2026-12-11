@@ -128,6 +128,67 @@ def extract_pptx_text(uploaded_files) -> str:
     return combined[:8000]
 
 
+def build_schema_str(meta: dict) -> str:
+    schema_lines = [
+        "{",
+        '  "exam_instructions": ["Instruction 1", "Instruction 2"],',
+        '  "part_a_mcqs": [',
+        "    {",
+        '      "q_no": 1,',
+        '      "question": "...",',
+        '      "options": ["A) ...", "B) ...", "C) ...", "D) ..."],',
+        '      "correct_answer": "A) ...",',
+        '      "clo": "CLO1",',
+        '      "bloom_level": "Remember / Understand",',
+        f'      "marks": {meta["marks_mcq"]}',
+        "    }",
+        "  ],",
+        '  "part_b_short": [',
+        "    {",
+        '      "q_no": 1,',
+        '      "question": "...",',
+        '      "model_answer": "...",',
+        '      "clo": "CLO2",',
+        '      "bloom_level": "Apply",',
+        f'      "marks": {meta["marks_short"]}',
+        "    }",
+        "  ],",
+        '  "part_c_long": [',
+        "    {",
+        "      \"q_no\": 1,",
+        '      "question": "...",',
+        '      "model_answer": "...",',
+        '      "clo": "CLO3",',
+        '      "bloom_level": "Analyze / Evaluate",',
+        f'      "marks": {meta["marks_long"]}',
+        "    }",
+        "  ],",
+        '  "scoring_rubric": [',
+        "    {",
+        '      "section": "Part B - Short Answer Questions",',
+        '      "criterion": "Conceptual Accuracy & Completeness",',
+        '      "excellent": "100% marks: ...",',
+        '      "good": "75% marks: ...",',
+        '      "satisfactory": "50% marks: ...",',
+        '      "unsatisfactory": "0-25% marks: ..."',
+        "    }",
+        "  ],",
+        '  "clo_assessment": [',
+        "    {",
+        '      "clo_id": "CLO1",',
+        '      "clo_description": "...",',
+        '      "mapped_questions": "Part A (Q1, Q2), Part B (Q1)",',
+        '      "bloom_levels": "Understand, Apply",',
+        '      "allocated_marks": 5,',
+        '      "percentage_of_exam": 25.0,',
+        '      "attainment_target_note": "Students scoring >= 70% on these items demonstrate CLO1 attainment."',
+        "    }",
+        "  ]",
+        "}",
+    ]
+    return "\n".join(schema_lines)
+
+
 def generate_du_assessment(
     key: str,
     model_id: str,
@@ -145,49 +206,43 @@ def generate_du_assessment(
         "instead of unescaped double quotes and keep text on single lines (use \\n if a break is needed)."
     )
 
-    schema_template = """{
-  "exam_instructions": ["Instruction 1", "Instruction 2"],
-  "part_a_mcqs": [
-    {
-      "q_no": 1,
-      "question": "...",
-      "options": ["A) ...", "B) ...", "C) ...", "D) ..."],
-      "correct_answer": "A) ...",
-      "clo": "CLO1",
-      "bloom_level": "Remember / Understand",
-      "marks": __MARKS_MCQ__
-    }
-  ],
-  "part_b_short": [
-    {
-      "q_no": 1,
-      "question": "...",
-      "model_answer": "...",
-      "clo": "CLO2",
-      "bloom_level": "Apply",
-      "marks": __MARKS_SHORT__
-    }
-  ],
-  "part_c_long": [
-    {
-      "q_no": 1,
-      "question": "...",
-      "model_answer": "...",
-      "clo": "CLO3",
-      "bloom_level": "Analyze / Evaluate",
-      "marks": __MARKS_LONG__
-    }
-  ],
-  "scoring_rubric": [
-    {
-      "section": "Part B - Short Answer Questions",
-      "criterion": "Conceptual Accuracy & Completeness",
-      "excellent": "100% marks: ...",
-      "good": "75% marks: ...",
-      "satisfactory": "50% marks: ...",
-      "unsatisfactory": "0-25% marks: ..."
-    }
-  ],
-  "clo_assessment": [
-    {
-      "clo_id": "CLO
+    json_schema_str = build_schema_str(meta)
+
+    user_prompt = (
+        f"Create a complete **{meta['exam_type']}** for Dhofar University based ONLY on the uploaded lecture slides below.\n\n"
+        f"### COURSE METADATA\n"
+        f"- College: {meta['college']}\n"
+        f"- Department: {meta['department']}\n"
+        f"- Course: {meta['course_code']}\n"
+        f"- Semester: {meta['semester']}\n"
+        f"- Assessment Type: {meta['exam_type']}\n"
+        f"- Duration: {meta['duration']}\n"
+        f"- Total Marks: {meta['total_marks']}\n\n"
+        f"### APPROVED COURSE LEARNING OUTCOMES (CLOs)\n"
+        f"{clos_text}\n\n"
+        f"### LECTURE SLIDE CONTENT\n"
+        f"{slide_content}\n\n"
+        f"### REQUIRED PAPER STRUCTURE\n"
+        f"1. **Part A - MCQs:** {meta['num_mcq']} questions, {meta['marks_mcq']} marks each (4 options A-D, correct answer, Bloom's level, mapped CLO ID).\n"
+        f"2. **Part B - Short Answer Questions:** {meta['num_short']} questions, {meta['marks_short']} marks each (concise model answer, Bloom's level, mapped CLO ID).\n"
+        f"3. **Part C - Long / Analytical Questions:** {meta['num_long']} questions, {meta['marks_long']} marks each (structured model solution outline, Bloom's level, mapped CLO ID).\n"
+        f"4. **Scoring Rubric:** Criteria across Part A, Part B, and Part C (excellent, good, satisfactory, unsatisfactory).\n"
+        f"5. **CLO Assessment & Alignment Matrix:** Every CLO with mapped questions, Bloom's levels, allocated marks, percentage of exam, and attainment benchmark.\n\n"
+        f"### JSON FORMATTING RULES\n"
+        f"- Return strictly valid JSON with proper commas between all array elements and object properties.\n"
+        f"- Do not include raw double quotes inside string values; use single quotes (') instead.\n"
+        f"- Do not include unescaped newlines inside string values.\n\n"
+        f"### JSON SCHEMA\n"
+        f"{json_schema_str}\n"
+    )
+
+    question_count = meta["num_mcq"] + meta["num_short"] + meta["num_long"]
+    completion_budget = min(8192, max(4500, 3000 + question_count * 160))
+
+    last_error = None
+    for _ in range(2):
+        response = client.chat.completions.create(
+            model=model_id,
+            temperature=0.2,
+            max_completion_tokens=completion_budget,
+            response_format={"type": "json_object
