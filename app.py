@@ -56,19 +56,42 @@ def parse_json_response(raw_text: str) -> dict:
 
 
 def build_groq_client(api_key: str) -> OpenAI:
-    # Avoid stale or invalid proxy variables on cloud/campus hosts
-    for proxy_var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
-        os.environ.pop(proxy_var, None)
+    """
+    Create a Groq client using its OpenAI-compatible API endpoint.
+
+    Important:
+    - Keep the base URL as a normal URL (not a Markdown hyperlink).
+    - Do not delete proxy environment variables. Streamlit Cloud or a
+      managed network may need them to reach external services.
+    - Use a bounded timeout and a small retry count.
+    """
+    if not api_key or not api_key.strip():
+        raise ValueError("GROQ_API_KEY is missing. Add it to Streamlit Secrets.")
 
     http_client = httpx.Client(
-        timeout=httpx.Timeout(90.0, connect=20.0),
+        timeout=httpx.Timeout(90.0, connect=30.0),
+        follow_redirects=True,
+        trust_env=True,
     )
+
     return OpenAI(
         api_key=api_key.strip(),
-        base_url="[https://api.groq.com/openai/v1](https://api.groq.com/openai/v1)",
+        base_url="https://api.groq.com/openai/v1",
         http_client=http_client,
-        max_retries=4,
+        max_retries=2,
     )
+
+
+def get_exception_details(exc: Exception) -> str:
+    """Return the exception and its underlying network cause, if available."""
+    details = [f"{type(exc).__name__}: {exc}"]
+    cause = exc.__cause__ or exc.__context__
+    depth = 0
+    while cause is not None and depth < 4:
+        details.append(f"Caused by {type(cause).__name__}: {cause}")
+        cause = cause.__cause__ or cause.__context__
+        depth += 1
+    return " | ".join(details)
 
 
 # --- Header ---
@@ -90,6 +113,22 @@ with st.sidebar:
         model_name = st.text_input("Custom Groq Model ID", value=DEFAULT_FREE_MODEL).strip() or DEFAULT_FREE_MODEL
     else:
         model_name = selected_option
+
+    test_connection = st.button("🔌 Test Groq API Connection", use_container_width=True)
+    if test_connection:
+        if not api_key:
+            st.error("Enter GROQ_API_KEY in Streamlit Secrets or in the API key field.")
+        else:
+            try:
+                test_client = build_groq_client(api_key)
+                test_client.models.list()
+                st.success("Groq API connection and API key are working.")
+            except APIStatusError as exc:
+                st.error(f"Groq responded, but returned HTTP {exc.status_code}.")
+                st.code(str(exc))
+            except Exception as exc:
+                st.error("Groq connection test failed.")
+                st.code(get_exception_details(exc))
 
     st.divider()
     st.header("🏫 Course Details")
@@ -129,7 +168,7 @@ def extract_pptx_text(uploaded_files) -> str:
         return ""
     extracted_chunks = []
     for file in uploaded_files:
-        prs = Presentation(io.BytesIO(file.read()))
+        prs = Presentation(io.BytesIO(file.getvalue()))
         file_text = [f"=== SOURCE FILE: {file.name} ==="]
         for slide_idx, slide in enumerate(prs.slides, start=1):
             slide_lines = []
@@ -263,6 +302,9 @@ Create a complete **{meta['exam_type']}** for Dhofar University based ONLY on th
             ],
         )
         content = response.choices[0].message.content or ""
+        if not content.strip():
+            last_error = ValueError("The model returned an empty response.")
+            continue
         try:
             return parse_json_response(content)
         except Exception as exc:
@@ -411,9 +453,12 @@ if generate_btn:
                     st.session_state["du_meta"] = meta
                     st.session_state["du_clos"] = clos_input.strip()
         except APIConnectionError as exc:
-            st.error(
-                f"Could not reach Groq API (`APIConnectionError`): {exc}. "
-                "Check outbound HTTPS access to `api.groq.com`, verify `GROQ_API_KEY`, or check Streamlit Cloud logs."
+            st.error("The app could not establish a connection to the Groq API.")
+            st.code(get_exception_details(exc))
+            st.info(
+                "The API endpoint in this updated file is corrected. If this error continues, "
+                "the details above should identify whether the failure is DNS, TLS, proxy, "
+                "or network related. Check the Streamlit Cloud app logs as well."
             )
         except RateLimitError as exc:
             st.error(f"Groq rate limit reached (`RateLimitError`): {exc}. Wait briefly or switch models in the sidebar.")
@@ -560,3 +605,4 @@ if "du_assessment" in st.session_state:
             st.markdown("#### Marks Distribution Across CLOs")
             chart_df = pd.DataFrame(clo_items)[["clo_id", "allocated_marks"]].set_index("clo_id")
             st.bar_chart(chart_df)
+
