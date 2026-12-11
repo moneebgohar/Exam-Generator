@@ -20,25 +20,20 @@ st.set_page_config(
     page_title="Dhofar University Assessment Generator",
     page_icon="🎓",
     layout="wide",
+    initial_sidebar_state="expanded",
 )
 
 
-def get_groq_api_key() -> str:
+def get_secret_or_env_key() -> str:
     env_key = os.getenv("GROQ_API_KEY", "").strip()
     if env_key:
         return env_key
     try:
-        secret_key = str(st.secrets.get("GROQ_API_KEY", "")).strip()
-        if secret_key:
-            return secret_key
+        if "GROQ_API_KEY" in st.secrets:
+            return str(st.secrets["GROQ_API_KEY"]).strip()
     except Exception:
         pass
-    return st.sidebar.text_input(
-        "Groq API Key",
-        type="password",
-        placeholder="gsk_...",
-        help="Get a free API key at console.groq.com or add GROQ_API_KEY in Streamlit Secrets",
-    ).strip()
+    return ""
 
 
 def parse_json_response(raw_text: str) -> dict:
@@ -59,7 +54,6 @@ def parse_json_response(raw_text: str) -> dict:
     except json.JSONDecodeError:
         pass
 
-    # Fallback for unescaped literal newlines/tabs inside JSON strings
     sanitized = (
         cleaned.replace("\r\n", "\\n")
         .replace("\n", "\\n")
@@ -79,17 +73,8 @@ def parse_json_response(raw_text: str) -> dict:
 
 
 def build_groq_client(api_key: str) -> OpenAI:
-    """
-    Create a Groq client using its OpenAI-compatible API endpoint.
-
-    Important:
-    - Keep the base URL as a normal URL (not a Markdown hyperlink).
-    - Do not delete proxy environment variables. Streamlit Cloud or a
-      managed network may need them to reach external services.
-    - Use a bounded timeout and a small retry count.
-    """
     if not api_key or not api_key.strip():
-        raise ValueError("GROQ_API_KEY is missing. Add it to Streamlit Secrets.")
+        raise ValueError("GROQ_API_KEY is missing. Enter it in the sidebar or add it to Streamlit Secrets.")
 
     http_client = httpx.Client(
         timeout=httpx.Timeout(90.0, connect=30.0),
@@ -106,7 +91,6 @@ def build_groq_client(api_key: str) -> OpenAI:
 
 
 def get_exception_details(exc: Exception) -> str:
-    """Return the exception and its underlying network cause, if available."""
     details = [f"{type(exc).__name__}: {exc}"]
     cause = exc.__cause__ or exc.__context__
     depth = 0
@@ -117,75 +101,6 @@ def get_exception_details(exc: Exception) -> str:
     return " | ".join(details)
 
 
-# --- Header ---
-st.title("🎓 Dhofar University Assessment Generator")
-st.caption("Automated Exam Paper, CLO Mapping & Rubric Builder from Lecture PPTs • Powered by Groq Free Tier")
-
-# --- Sidebar: Configuration & Course Metadata ---
-with st.sidebar:
-    st.header("⚙️ Configuration")
-    api_key = get_groq_api_key()
-
-    selected_option = st.selectbox(
-        "Free Groq Model",
-        FREE_TIER_MODELS,
-        index=0,
-        help="Free tier models are subject to Groq rate limits (RPM/RPD/TPM/TPD).",
-    )
-    if selected_option == "Custom Model ID...":
-        model_name = st.text_input("Custom Groq Model ID", value=DEFAULT_FREE_MODEL).strip() or DEFAULT_FREE_MODEL
-    else:
-        model_name = selected_option
-
-    test_connection = st.button("🔌 Test Groq API Connection", use_container_width=True)
-    if test_connection:
-        if not api_key:
-            st.error("Enter GROQ_API_KEY in Streamlit Secrets or in the API key field.")
-        else:
-            try:
-                test_client = build_groq_client(api_key)
-                test_client.models.list()
-                st.success("Groq API connection and API key are working.")
-            except APIStatusError as exc:
-                st.error(f"Groq responded, but returned HTTP {exc.status_code}.")
-                st.code(str(exc))
-            except Exception as exc:
-                st.error("Groq connection test failed.")
-                st.code(get_exception_details(exc))
-
-    st.divider()
-    st.header("🏫 Course Details")
-    college = st.text_input("College", value="College of Arts and Applied Sciences")
-    department = st.text_input("Department", value="Department of Computer Science")
-    course_code = st.text_input("Course Code & Title", value="CMPS 101 - Introduction to Computing")
-    semester = st.text_input("Academic Year / Semester", value="Fall 2026 - 2027")
-    instructor = st.text_input("Instructor Name", placeholder="Dr. ...")
-
-    st.divider()
-    st.header("📝 Exam Structure")
-    exam_type = st.selectbox(
-        "Assessment Type",
-        ["Test / Quiz", "Midterm Examination", "Final Examination"],
-        index=1,
-    )
-    duration = st.text_input("Exam Duration", value="90 Minutes")
-
-    col_q1, col_q2, col_q3 = st.columns(3)
-    with col_q1:
-        num_mcq = st.number_input("MCQs", min_value=1, max_value=30, value=5)
-        marks_mcq = st.number_input("Marks/MCQ", min_value=0.5, max_value=5.0, value=1.0, step=0.5)
-    with col_q2:
-        num_short = st.number_input("Short Qs", min_value=1, max_value=15, value=3)
-        marks_short = st.number_input("Marks/Short", min_value=1.0, max_value=10.0, value=3.0, step=0.5)
-    with col_q3:
-        num_long = st.number_input("Long Qs", min_value=1, max_value=10, value=2)
-        marks_long = st.number_input("Marks/Long", min_value=2.0, max_value=20.0, value=8.0, step=1.0)
-
-    total_marks = (num_mcq * marks_mcq) + (num_short * marks_short) + (num_long * marks_long)
-    st.info(f"**Calculated Total Marks:** {total_marks:g}")
-
-
-# --- Helper: Extract Text from Uploaded PPTX Files ---
 def extract_pptx_text(uploaded_files) -> str:
     if not uploaded_files:
         return ""
@@ -213,7 +128,6 @@ def extract_pptx_text(uploaded_files) -> str:
     return combined[:8000]
 
 
-# --- Helper: Generate Assessment via Groq Free Model ---
 def generate_du_assessment(
     key: str,
     model_id: str,
@@ -287,115 +201,4 @@ Create a complete **{meta['exam_type']}** for Dhofar University based ONLY on th
   ],
   "part_c_long": [
     {{
-      "q_no": 1,
-      "question": "...",
-      "model_answer": "...",
-      "clo": "CLO3",
-      "bloom_level": "Analyze / Evaluate",
-      "marks": {meta['marks_long']}
-    }}
-  ],
-  "scoring_rubric": [
-    {{
-      "section": "Part B - Short Answer Questions",
-      "criterion": "Conceptual Accuracy & Completeness",
-      "excellent": "100% marks: ...",
-      "good": "75% marks: ...",
-      "satisfactory": "50% marks: ...",
-      "unsatisfactory": "0-25% marks: ..."
-    }}
-  ],
-  "clo_assessment": [
-    {{
-      "clo_id": "CLO1",
-      "clo_description": "...",
-      "mapped_questions": "Part A (Q1, Q2), Part B (Q1)",
-      "bloom_levels": "Understand, Apply",
-      "allocated_marks": 5,
-      "percentage_of_exam": 25.0,
-      "attainment_target_note": "Students scoring >= 70% on these items demonstrate CLO1 attainment."
-    }}
-  ]
-}}
-"""
-
-    question_count = meta["num_mcq"] + meta["num_short"] + meta["num_long"]
-    completion_budget = min(8192, max(4500, 3000 + question_count * 160))
-
-    last_error = None
-    for _ in range(2):
-        response = client.chat.completions.create(
-            model=model_id,
-            temperature=0.2,
-            max_completion_tokens=completion_budget,
-            response_format={"type": "json_object"},
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-        )
-        content = response.choices[0].message.content or ""
-        if not content.strip():
-            last_error = ValueError("The model returned an empty response.")
-            continue
-        try:
-            return parse_json_response(content)
-        except Exception as exc:
-            last_error = exc
-
-    raise ValueError(f"Model output could not be parsed as JSON after retry: {last_error}")
-
-
-# --- Format Exportable Markdown Document ---
-def build_markdown_export(data: dict, meta: dict, clos_text: str) -> str:
-    lines = [
-        "# DHOFAR UNIVERSITY",
-        f"## {meta['college']}",
-        f"### {meta['department']}",
-        "",
-        f"**Course:** {meta['course_code']} | **Semester:** {meta['semester']}",
-        f"**Assessment:** {meta['exam_type']} | **Duration:** {meta['duration']} | **Total Marks:** {meta['total_marks']:g}",
-        f"**Instructor:** {meta['instructor'] or '____________________'}",
-        "",
-        "---",
-        "### Approved Course Learning Outcomes (CLOs)",
-        clos_text,
-        "",
-        "### General Instructions",
-    ]
-    for inst in data.get("exam_instructions", []):
-        lines.append(f"- {inst}")
-
-    lines.extend(["", "---", f"## Part A: Multiple Choice Questions ({meta['num_mcq'] * meta['marks_mcq']:g} Marks)"])
-    for q in data.get("part_a_mcqs", []):
-        lines.append(
-            f"**Q{q.get('q_no')}.** {q.get('question')} "
-            f"*[{q.get('clo')} | {q.get('bloom_level')} | {q.get('marks')} Mark(s)]*"
-        )
-        for opt in q.get("options", []):
-            lines.append(f"- {opt}")
-        lines.append("")
-
-    lines.extend(["", "---", f"## Part B: Short Answer Questions ({meta['num_short'] * meta['marks_short']:g} Marks)"])
-    for q in data.get("part_b_short", []):
-        lines.append(
-            f"**Q{q.get('q_no')}.** {q.get('question')} "
-            f"*[{q.get('clo')} | {q.get('bloom_level')} | {q.get('marks')} Marks]*"
-        )
-        lines.append("")
-
-    lines.extend(["", "---", f"## Part C: Long / Analytical Questions ({meta['num_long'] * meta['marks_long']:g} Marks)"])
-    for q in data.get("part_c_long", []):
-        lines.append(
-            f"**Q{q.get('q_no')}.** {q.get('question')} "
-            f"*[{q.get('clo')} | {q.get('bloom_level')} | {q.get('marks')} Marks]*"
-        )
-        lines.append("")
-
-    lines.extend(["", "---", "## Answer Key & Model Solutions", "### Part A Key"])
-    for q in data.get("part_a_mcqs", []):
-        lines.append(f"- **Q{q.get('q_no')}:** {q.get('correct_answer')} ({q.get('clo')})")
-
-    lines.extend(["", "### Part B Model Answers"])
-    for q in data.get("part_b_short", []):
-        lines.append(f"- **Q{q.get('q_no')} ({q.get('clo')}):** {q.get('model_answer')}")
+      "q_no":
