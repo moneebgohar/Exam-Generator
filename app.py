@@ -339,4 +339,8 @@ col_left, col_right = st.columns([1, 1])
 
 with col_left:
     st.subheader("1. Upload Lecture Slides (.pptx)")
-    uploaded_ppts = st.file
+    uploaded_ppts = st.file_uploader(
+        "Upload one or more PowerPoint files covering the exam scope",
+        type=["pptx"],
+        accept_multiple_files=True,
+    )
