@@ -2,9 +2,10 @@ import io
 import json
 import os
 import re
+import httpx
 import pandas as pd
 import streamlit as st
-from openai import OpenAI
+from openai import APIConnectionError, APIStatusError, OpenAI, RateLimitError
 from pptx import Presentation
 
 DEFAULT_FREE_MODEL = "openai/gpt-oss-20b"
@@ -52,6 +53,22 @@ def parse_json_response(raw_text: str) -> dict:
         if match:
             return json.loads(match.group(0))
         raise
+
+
+def build_groq_client(api_key: str) -> OpenAI:
+    # Avoid stale or invalid proxy variables on cloud/campus hosts
+    for proxy_var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        os.environ.pop(proxy_var, None)
+
+    http_client = httpx.Client(
+        timeout=httpx.Timeout(90.0, connect=20.0),
+    )
+    return OpenAI(
+        api_key=api_key.strip(),
+        base_url="[https://api.groq.com/openai/v1](https://api.groq.com/openai/v1)",
+        http_client=http_client,
+        max_retries=4,
+    )
 
 
 # --- Header ---
@@ -131,7 +148,7 @@ def extract_pptx_text(uploaded_files) -> str:
         extracted_chunks.append("\n\n".join(file_text))
 
     combined = "\n\n".join(extracted_chunks)
-    return combined[:10000]
+    return combined[:8000]
 
 
 # --- Helper: Generate Assessment via Groq Free Model ---
@@ -142,12 +159,7 @@ def generate_du_assessment(
     clos_text: str,
     meta: dict,
 ) -> dict:
-    client = OpenAI(
-        api_key=key.strip(),
-        base_url="[https://api.groq.com/openai/v1](https://api.groq.com/openai/v1)",
-        timeout=60.0,
-        max_retries=3,
-    )
+    client = build_groq_client(key)
 
     system_prompt = (
         "You are a senior university assessment specialist at Dhofar University (Salalah, Oman). "
@@ -244,7 +256,7 @@ Create a complete **{meta['exam_type']}** for Dhofar University based ONLY on th
         response = client.chat.completions.create(
             model=model_id,
             temperature=0.3,
-            max_completion_tokens=4096,
+            max_completion_tokens=3000,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -398,6 +410,15 @@ if generate_btn:
                     st.session_state["du_assessment"] = result
                     st.session_state["du_meta"] = meta
                     st.session_state["du_clos"] = clos_input.strip()
+        except APIConnectionError as exc:
+            st.error(
+                f"Could not reach Groq API (`APIConnectionError`): {exc}. "
+                "Check outbound HTTPS access to `api.groq.com`, verify `GROQ_API_KEY`, or check Streamlit Cloud logs."
+            )
+        except RateLimitError as exc:
+            st.error(f"Groq rate limit reached (`RateLimitError`): {exc}. Wait briefly or switch models in the sidebar.")
+        except APIStatusError as exc:
+            st.error(f"Groq API returned status {exc.status_code}: {exc.message}")
         except Exception as exc:
             st.error(f"Generation failed ({type(exc).__name__}): {exc}")
 
