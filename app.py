@@ -44,15 +44,38 @@ def get_groq_api_key() -> str:
 def parse_json_response(raw_text: str) -> dict:
     cleaned = raw_text.strip()
     if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\s*```$", "", cleaned)
+
+    start_idx = cleaned.find("{")
+    if start_idx == -1:
+        raise json.JSONDecodeError("No JSON object found in model output.", cleaned, 0)
+    cleaned = cleaned[start_idx:]
+
     try:
-        return json.loads(cleaned)
+        obj, _ = json.JSONDecoder().raw_decode(cleaned)
+        if isinstance(obj, dict):
+            return obj
     except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
-        if match:
-            return json.loads(match.group(0))
-        raise
+        pass
+
+    # Fallback for unescaped literal newlines/tabs inside JSON strings
+    sanitized = (
+        cleaned.replace("\r\n", "\\n")
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+    )
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(sanitized)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError as exc:
+        window_start = max(0, exc.pos - 140)
+        window_end = min(len(sanitized), exc.pos + 140)
+        snippet = sanitized[window_start:window_end]
+        raise ValueError(f"{exc} | Near: {snippet!r}") from exc
+
+    raise ValueError("Parsed JSON root was not a JSON object.")
 
 
 def build_groq_client(api_key: str) -> OpenAI:
@@ -76,7 +99,7 @@ def build_groq_client(api_key: str) -> OpenAI:
 
     return OpenAI(
         api_key=api_key.strip(),
-        base_url="https://api.groq.com/openai/v1",
+        base_url="[https://api.groq.com/openai/v1](https://api.groq.com/openai/v1)",
         http_client=http_client,
         max_retries=2,
     )
@@ -204,7 +227,8 @@ def generate_du_assessment(
         "You are a senior university assessment specialist at Dhofar University (Salalah, Oman). "
         "Create a rigorous examination paper strictly grounded in the provided lecture slides and "
         "mapped to approved Course Learning Outcomes (CLOs) and Bloom's Taxonomy. "
-        "Respond with ONLY one raw JSON object. Do not wrap in markdown fences or add commentary."
+        "Respond with ONLY one valid JSON object. Inside JSON string values, use single quotes (') "
+        "instead of unescaped double quotes (\") and keep text on single lines (use \\n if a break is needed)."
     )
 
     user_prompt = f"""
@@ -232,7 +256,12 @@ Create a complete **{meta['exam_type']}** for Dhofar University based ONLY on th
 4. **Scoring Rubric:** Criteria across Part A, Part B, and Part C (excellent, good, satisfactory, unsatisfactory).
 5. **CLO Assessment & Alignment Matrix:** Every CLO with mapped questions, Bloom's levels, allocated marks, percentage of exam, and attainment benchmark.
 
-### JSON SCHEMA (Return ONLY valid JSON)
+### JSON FORMATTING RULES
+- Return strictly valid JSON with proper commas between all array elements and object properties.
+- Do not include raw double quotes inside string values; use single quotes (') instead.
+- Do not include unescaped newlines inside string values.
+
+### JSON SCHEMA
 {{
   "exam_instructions": ["Instruction 1", "Instruction 2"],
   "part_a_mcqs": [
@@ -290,12 +319,16 @@ Create a complete **{meta['exam_type']}** for Dhofar University based ONLY on th
 }}
 """
 
+    question_count = meta["num_mcq"] + meta["num_short"] + meta["num_long"]
+    completion_budget = min(8192, max(4500, 3000 + question_count * 160))
+
     last_error = None
     for _ in range(2):
         response = client.chat.completions.create(
             model=model_id,
-            temperature=0.3,
-            max_completion_tokens=3000,
+            temperature=0.2,
+            max_completion_tokens=completion_budget,
+            response_format={"type": "json_object"},
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -366,243 +399,3 @@ def build_markdown_export(data: dict, meta: dict, clos_text: str) -> str:
     lines.extend(["", "### Part B Model Answers"])
     for q in data.get("part_b_short", []):
         lines.append(f"- **Q{q.get('q_no')} ({q.get('clo')}):** {q.get('model_answer')}")
-
-    lines.extend(["", "### Part C Model Answers"])
-    for q in data.get("part_c_long", []):
-        lines.append(f"- **Q{q.get('q_no')} ({q.get('clo')}):** {q.get('model_answer')}")
-
-    lines.extend(["", "---", "## Scoring Rubric"])
-    for r in data.get("scoring_rubric", []):
-        lines.append(f"### {r.get('section')} — {r.get('criterion')}")
-        lines.append(f"- **Excellent:** {r.get('excellent')}")
-        lines.append(f"- **Good:** {r.get('good')}")
-        lines.append(f"- **Satisfactory:** {r.get('satisfactory')}")
-        lines.append(f"- **Unsatisfactory:** {r.get('unsatisfactory')}")
-        lines.append("")
-
-    lines.extend(["", "---", "## CLO Assessment & Mapping Summary"])
-    for c in data.get("clo_assessment", []):
-        lines.append(
-            f"- **{c.get('clo_id')}** ({c.get('allocated_marks')} Marks / {c.get('percentage_of_exam')}%): "
-            f"{c.get('clo_description')} — *Mapped to:* {c.get('mapped_questions')} | *Target:* {c.get('attainment_target_note')}"
-        )
-
-    return "\n".join(lines)
-
-
-# --- Main Workspace: Inputs ---
-col_left, col_right = st.columns([1, 1])
-
-with col_left:
-    st.subheader("1. Upload Lecture Slides (.pptx)")
-    uploaded_ppts = st.file_uploader(
-        "Upload one or more PowerPoint files covering the exam scope",
-        type=["pptx"],
-        accept_multiple_files=True,
-    )
-
-with col_right:
-    st.subheader("2. Approved Course Learning Outcomes (CLOs)")
-    clos_input = st.text_area(
-        "Enter the approved CLOs from the Dhofar University Course Syllabus",
-        height=160,
-        value=(
-            "CLO1: Explain core computing concepts, hardware components, and data representation.\n"
-            "CLO2: Apply algorithmic thinking and problem-solving techniques to structured tasks.\n"
-            "CLO3: Analyze system requirements and evaluate appropriate software or network solutions."
-        ),
-    )
-
-generate_btn = st.button("🚀 Generate Exam Paper, Rubric & CLO Assessment", type="primary", use_container_width=True)
-
-if generate_btn:
-    if not api_key:
-        st.error("Please enter your GROQ_API_KEY in the sidebar or Streamlit Secrets.")
-    elif not uploaded_ppts:
-        st.warning("Please upload at least one PowerPoint (`.pptx`) file.")
-    elif not clos_input.strip():
-        st.warning("Please enter the approved Course Learning Outcomes (CLOs).")
-    else:
-        try:
-            with st.spinner("Extracting slide content from PPTX files..."):
-                slides_text = extract_pptx_text(uploaded_ppts)
-
-            if not slides_text.strip():
-                st.error("No readable text was found in the uploaded PPTX files.")
-            else:
-                meta = {
-                    "college": college,
-                    "department": department,
-                    "course_code": course_code,
-                    "semester": semester,
-                    "instructor": instructor,
-                    "exam_type": exam_type,
-                    "duration": duration,
-                    "num_mcq": num_mcq,
-                    "marks_mcq": marks_mcq,
-                    "num_short": num_short,
-                    "marks_short": marks_short,
-                    "num_long": num_long,
-                    "marks_long": marks_long,
-                    "total_marks": total_marks,
-                    "model_name": model_name,
-                }
-                with st.spinner(f"Generating DU exam paper with `{model_name}`..."):
-                    result = generate_du_assessment(api_key.strip(), model_name, slides_text, clos_input.strip(), meta)
-                    st.session_state["du_assessment"] = result
-                    st.session_state["du_meta"] = meta
-                    st.session_state["du_clos"] = clos_input.strip()
-        except APIConnectionError as exc:
-            st.error("The app could not establish a connection to the Groq API.")
-            st.code(get_exception_details(exc))
-            st.info(
-                "The API endpoint in this updated file is corrected. If this error continues, "
-                "the details above should identify whether the failure is DNS, TLS, proxy, "
-                "or network related. Check the Streamlit Cloud app logs as well."
-            )
-        except RateLimitError as exc:
-            st.error(f"Groq rate limit reached (`RateLimitError`): {exc}. Wait briefly or switch models in the sidebar.")
-        except APIStatusError as exc:
-            st.error(f"Groq API returned status {exc.status_code}: {exc.message}")
-        except Exception as exc:
-            st.error(f"Generation failed ({type(exc).__name__}): {exc}")
-
-# --- Display Results ---
-if "du_assessment" in st.session_state:
-    data = st.session_state["du_assessment"]
-    meta = st.session_state["du_meta"]
-    clos_saved = st.session_state["du_clos"]
-
-    st.divider()
-
-    md_export = build_markdown_export(data, meta, clos_saved)
-    json_export = json.dumps(data, indent=2)
-
-    dl_col1, dl_col2 = st.columns(2)
-    with dl_col1:
-        st.download_button(
-            "📥 Download Complete Exam Package (Markdown)",
-            data=md_export,
-            file_name=f"DU_{meta['course_code'].replace(' ', '_')}_{meta['exam_type'].replace(' ', '_')}.md",
-            mime="text/markdown",
-            use_container_width=True,
-        )
-    with dl_col2:
-        st.download_button(
-            "📥 Download Structured Data (JSON)",
-            data=json_export,
-            file_name=f"DU_{meta['course_code'].replace(' ', '_')}_Assessment.json",
-            mime="application/json",
-            use_container_width=True,
-        )
-
-    tab_paper, tab_key, tab_rubric, tab_clo = st.tabs(
-        [
-            "📄 Question Paper",
-            "✅ Answer Key & Model Solutions",
-            "📏 Scoring Rubric",
-            "🎯 CLO Assessment & Mapping",
-        ]
-    )
-
-    with tab_paper:
-        st.markdown(f"### DHOFAR UNIVERSITY — {meta['college'].upper()}")
-        st.markdown(f"**{meta['department']}** | **{meta['course_code']}** | **{meta['semester']}**")
-        st.markdown(
-            f"**Assessment:** {meta['exam_type']} | **Duration:** {meta['duration']} | **Total Marks:** {meta['total_marks']:g}"
-        )
-        st.markdown("**Instructions:**")
-        for inst in data.get("exam_instructions", []):
-            st.markdown(f"- {inst}")
-
-        st.divider()
-        st.subheader(f"Part A: Multiple Choice Questions ({meta['num_mcq'] * meta['marks_mcq']:g} Marks)")
-        for q in data.get("part_a_mcqs", []):
-            st.markdown(
-                f"**Q{q.get('q_no')}.** {q.get('question')}  "
-                f"`[{q.get('clo')} | {q.get('bloom_level')} | {q.get('marks')} Mark(s)]`"
-            )
-            for opt in q.get("options", []):
-                st.markdown(f"&nbsp;&nbsp;&nbsp;&nbsp;{opt}")
-            st.write("")
-
-        st.divider()
-        st.subheader(f"Part B: Short Answer Questions ({meta['num_short'] * meta['marks_short']:g} Marks)")
-        for q in data.get("part_b_short", []):
-            st.markdown(
-                f"**Q{q.get('q_no')}.** {q.get('question')}  "
-                f"`[{q.get('clo')} | {q.get('bloom_level')} | {q.get('marks')} Marks]`"
-            )
-            st.write("")
-
-        st.divider()
-        st.subheader(f"Part C: Long / Analytical Questions ({meta['num_long'] * meta['marks_long']:g} Marks)")
-        for q in data.get("part_c_long", []):
-            st.markdown(
-                f"**Q{q.get('q_no')}.** {q.get('question')}  "
-                f"`[{q.get('clo')} | {q.get('bloom_level')} | {q.get('marks')} Marks]`"
-            )
-            st.write("")
-
-    with tab_key:
-        st.subheader("Part A — MCQ Answer Key")
-        mcq_rows = [
-            {
-                "Q#": f"Q{q.get('q_no')}",
-                "Correct Answer": q.get("correct_answer"),
-                "Mapped CLO": q.get("clo"),
-                "Bloom's Level": q.get("bloom_level"),
-                "Marks": q.get("marks"),
-            }
-            for q in data.get("part_a_mcqs", [])
-        ]
-        if mcq_rows:
-            st.dataframe(pd.DataFrame(mcq_rows), use_container_width=True, hide_index=True)
-
-        st.subheader("Part B — Short Answer Model Solutions")
-        for q in data.get("part_b_short", []):
-            with st.expander(f"Q{q.get('q_no')} ({q.get('clo')} • {q.get('marks')} Marks)", expanded=True):
-                st.write(q.get("model_answer"))
-
-        st.subheader("Part C — Long Question Model Solutions")
-        for q in data.get("part_c_long", []):
-            with st.expander(f"Q{q.get('q_no')} ({q.get('clo')} • {q.get('marks')} Marks)", expanded=True):
-                st.write(q.get("model_answer"))
-
-    with tab_rubric:
-        st.subheader("Analytic Scoring Rubric")
-        rubric_items = data.get("scoring_rubric", [])
-        if rubric_items:
-            rubric_df = pd.DataFrame(rubric_items).rename(
-                columns={
-                    "section": "Exam Section",
-                    "criterion": "Criterion",
-                    "excellent": "Excellent (90-100%)",
-                    "good": "Good (75-89%)",
-                    "satisfactory": "Satisfactory (60-74%)",
-                    "unsatisfactory": "Unsatisfactory (<60%)",
-                }
-            )
-            st.table(rubric_df)
-
-    with tab_clo:
-        st.subheader("Course Learning Outcomes (CLO) Assessment Matrix")
-        clo_items = data.get("clo_assessment", [])
-        if clo_items:
-            clo_df = pd.DataFrame(clo_items).rename(
-                columns={
-                    "clo_id": "CLO",
-                    "clo_description": "Outcome Description",
-                    "mapped_questions": "Mapped Questions",
-                    "bloom_levels": "Bloom's Taxonomy",
-                    "allocated_marks": "Marks",
-                    "percentage_of_exam": "Weight (%)",
-                    "attainment_target_note": "Attainment Benchmark",
-                }
-            )
-            st.dataframe(clo_df, use_container_width=True, hide_index=True)
-
-            st.markdown("#### Marks Distribution Across CLOs")
-            chart_df = pd.DataFrame(clo_items)[["clo_id", "allocated_marks"]].set_index("clo_id")
-            st.bar_chart(chart_df)
-
